@@ -1,0 +1,58 @@
+name: Publish release to Modrinth
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub release tag (e.g. v0.0.2)
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: modrinth-publish
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+      MODRINTH_PROJECT: ${{ vars.MODRINTH_PROJECT_ID }}
+      GAME_VERSIONS: ${{ vars.MODRINTH_GAME_VERSIONS }}
+      LOADERS: ${{ vars.MODRINTH_LOADERS }}
+    steps:
+      - name: Publish existing release JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${MODRINTH_TOKEN:?Configure the MODRINTH_TOKEN repository secret}"
+          : "${MODRINTH_PROJECT:?Configure MODRINTH_PROJECT_ID}"
+          : "${GAME_VERSIONS:?Configure MODRINTH_GAME_VERSIONS as a JSON array}"
+          : "${LOADERS:?Configure MODRINTH_LOADERS as a JSON array}"
+          api=https://api.modrinth.com/v2
+          agent="Nacvunko/NacvuClaims (https://github.com/Nacvunko/NacvuClaims)"
+          gh release view "$TAG" --json name,tagName,body,isPrerelease,isDraft > release.json
+          jq -e '.isDraft == false' release.json >/dev/null
+          version="$(jq -r '.tagName | sub("^v"; "")' release.json)"
+          project="$(curl --fail-with-body -sS -H "User-Agent: $agent" -H "Authorization: $MODRINTH_TOKEN" "$api/project/$MODRINTH_PROJECT" | jq -er .id)"
+          curl --fail-with-body -sS -H "User-Agent: $agent" -H "Authorization: $MODRINTH_TOKEN" "$api/project/$project/version" > versions.json
+          if jq -e --arg v "$version" 'any(.[]; .version_number == $v)' versions.json >/dev/null; then
+            echo "Version $version already exists on Modrinth; not uploading a duplicate."
+            exit 0
+          fi
+          mkdir -p assets
+          gh release download "$TAG" --pattern '*.jar' --dir assets
+          shopt -s nullglob
+          jars=(assets/*.jar)
+          if [[ ${#jars[@]} -ne 1 ]]; then
+            echo "Expected exactly one plugin JAR in the release."
+            exit 1
+          fi
+          jq --arg project "$project" --arg version "$version" --argjson games "$GAME_VERSIONS" --argjson loaders "$LOADERS" '
+            {name: (.name // .tagName), version_number: $version, changelog: (.body // ""), dependencies: [], game_versions: $games, loaders: $loaders, version_type: (if .isPrerelease then "alpha" else "release" end), featured: false, project_id: $project, file_parts: ["plugin"], primary_file: "plugin", status: "listed"}
+          ' release.json > metadata.json
+          curl --fail-with-body -sS -X POST "$api/version" -H "User-Agent: $agent" -H "Authorization: $MODRINTH_TOKEN" -F 'data=<metadata.json;type=application/json' -F "plugin=@${jars[0]}" | jq '{id,version_number}'
