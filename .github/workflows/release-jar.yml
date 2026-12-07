@@ -1,0 +1,64 @@
+name: Create GitHub release from plugin JAR
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'NacvuClaims-*.jar'
+      - '.github/workflows/release-jar.yml'
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: nacvu-release-jar
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Find plugin JAR and publish release
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          files=(NacvuClaims-*.jar)
+          if (( ${#files[@]} == 0 )); then
+            # Recover the exact 0.0.2 binary if it has already been published to Modrinth.
+            hash=c2da262f6033258f74a08300ea6e1fce59e40c0e330ecf696876e80e74813dd8112bac7cc67874e2996d028f32574a18e4fa62a28b2396c6d5e429df108640c7
+            agent='Nacvunko/NacvuClaims (https://github.com/Nacvunko/NacvuClaims)'
+            if ! curl --fail -sS -H "User-Agent: $agent" "https://api.modrinth.com/v2/version_file/$hash?algorithm=sha512" > version.json; then
+              echo 'Exact 0.0.2 JAR not available on Modrinth. Upload the JAR to the root of this repository.'
+              exit 1
+            fi
+            url="$(jq -er --arg hash "$hash" '.files[] | select(.hashes.sha512 == $hash) | .url' version.json | head -n 1)"
+            [[ "$url" == https://cdn.modrinth.com/* ]]
+            curl --fail -sS -H "User-Agent: $agent" "$url" -o NacvuClaims-0.0.2.jar
+            echo "$hash  NacvuClaims-0.0.2.jar" | sha512sum -c -
+            files=(NacvuClaims-0.0.2.jar)
+          fi
+          jar="$(printf '%s\n' "${files[@]}" | sort -V | tail -n 1)"
+          [[ "$jar" =~ ^NacvuClaims-([0-9]+\.[0-9]+\.[0-9]+)\.jar$ ]]
+          version="${BASH_REMATCH[1]}"
+          tag="v$version"
+          unzip -tq "$jar"
+          unzip -p "$jar" plugin.yml | grep -Eq "^version: ['\"]?${version//./\\.}['\"]?[[:space:]]*$"
+          if gh release view "$tag" --json assets,isDraft > existing.json 2>/dev/null; then
+            if jq -e --arg jar "$jar" 'any(.assets[]; .name == $jar)' existing.json >/dev/null; then
+              mkdir -p existing
+              gh release download "$tag" --pattern "$jar" --dir existing
+              cmp "$jar" "existing/$jar"
+            else
+              gh release upload "$tag" "$jar"
+            fi
+            if jq -e '.isDraft' existing.json >/dev/null; then
+              gh release edit "$tag" --draft=false
+            fi
+          else
+            gh release create "$tag" "$jar" --target "$GITHUB_SHA" --title "Nacvu Claims $version" --notes "Nacvu Claims $version development build." --prerelease
+          fi
+          # Releases created by GITHUB_TOKEN do not trigger release workflows.
+          gh workflow run modrinth.yml --ref main -f tag="$tag"
